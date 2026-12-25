@@ -1,0 +1,75 @@
+name: mirror-sanctions-lists
+
+on:
+  schedule:
+    - cron: "17 6 * * *" # quotidien 06:17 UTC (OFAC publie en journée US)
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mirror
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      # Une liste douteuse n'est jamais publiée : l'ancienne version reste en place,
+      # les autres listes avancent, et le job finit en erreur (GitHub envoie un e-mail).
+      - name: Télécharger et contrôler chaque liste
+        run: |
+          mirror() { # fichier  URL  taille minimale  motif de début  motif de fin
+            local file="$1" url="$2" min="$3" start="$4" end="$5" size
+            if ! curl -fsSL --retry 3 --max-time 300 -o "new_$file" "$url"; then
+              echo "::error::$file : téléchargement impossible"; return 1
+            fi
+            size=$(stat -c%s "new_$file")
+            if [ "$size" -lt "$min" ]; then
+              echo "::error::$file : taille suspecte ($size octets)"; return 1
+            fi
+            if ! head -c 2000 "new_$file" | grep -q "$start"; then
+              echo "::error::$file : format inattendu"; return 1
+            fi
+            if ! tail -c 200 "new_$file" | grep -q "$end"; then
+              echo "::error::$file : fichier tronqué"; return 1
+            fi
+            mv "new_$file" "$file"
+            sha256sum "$file" | cut -d" " -f1 > "$file.sha256"
+            echo "$file : $size octets, $(cat "$file.sha256")"
+          }
+
+          failed=0
+          mirror sdn.xml "https://sanctionslistservice.ofac.treas.gov/api/PublicationPreview/exports/SDN.XML" \
+            10000000 "Record_Count" "</sdnList>" || failed=1
+          # Jeton public, le même pour tous, publié par la Commission européenne.
+          mirror eu.xml "https://webgate.ec.europa.eu/fsd/fsf/public/files/xmlFullSanctionsList_1_1/content?token=dG9rZW4tMjAxNw" \
+            10000000 "eu.europa.ec/fpi/fsd/export" "</export>" || failed=1
+          mirror un.xml "https://scsanctions.un.org/resources/xml/en/consolidated.xml" \
+            500000 "<CONSOLIDATED_LIST" "</CONSOLIDATED_LIST>" || failed=1
+          rm -f new_*
+          echo "FAILED=$failed" >> "$GITHUB_ENV"
+
+      - name: Publier si changé (historique maintenu à 1 commit)
+        run: |
+          git add -- *.xml *.xml.sha256
+          if git diff --cached --quiet; then
+            echo "inchangé — rien à publier"
+            exit 0
+          fi
+          date -u +"%Y-%m-%dT%H:%M:%SZ" > last_updated.txt
+          git add last_updated.txt
+          git config user.name "ofac-mirror-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git commit --amend -m "mirror: $(cat last_updated.txt) sdn.xml sha256=$(cat sdn.xml.sha256)"
+          git push --force
+
+      - name: Signaler une liste en échec
+        if: env.FAILED == '1'
+        run: exit 1
